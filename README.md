@@ -4,6 +4,8 @@
 
 ---
 
+<img width="960" height="640" alt="image" src="https://github.com/user-attachments/assets/bda1efed-9f34-4f6f-b7ad-df598544021a" />
+
 ## Возможности
 
 - **Поиск по YouTube Music** — объединяет официальные треки, видео, ремиксы и каверы без дубликатов (`rustypipe`).
@@ -25,6 +27,9 @@
   - поддержка системных медиа-клавиш и Windows SMTC (`souvlaki`).
 
 ---
+
+<img width="960" height="640" alt="image" src="https://github.com/user-attachments/assets/98b130b4-f33b-4fe3-ac3b-7145e70bc1c2" />
+
 
 ## Технологический стек
 
@@ -55,6 +60,9 @@ cargo build --release
 Готовый бинарник появится по пути `target/release/ytm-lite.exe`.
 
 ---
+
+<img width="960" height="640" alt="image" src="https://github.com/user-attachments/assets/f2ad27e6-5fe9-4e47-b9f7-88bd7ffe7af0" />
+
 
 ## Авторизация и хранение данных
 
