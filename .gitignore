@@ -1,0 +1,16 @@
+# Rust build artifacts & packaged archives
+/target/
+/dist/
+
+# Local runtime / cache / credential files
+rustypipe_cache.json
+auth.json
+history.json
+bg_snapshot.bin
+rustypipe-botguard*
+
+# Temporary / editor files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
