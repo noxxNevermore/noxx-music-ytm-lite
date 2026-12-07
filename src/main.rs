@@ -10,6 +10,7 @@ mod cover_cache;
 mod history;
 mod lyrics;
 mod media;
+mod single_instance;
 mod tray;
 mod ui;
 mod ytm;
@@ -108,6 +109,11 @@ fn main() -> Result<()> {
         }
     }
 
+    let (_single_instance_guard, single_instance_rx) = match single_instance::acquire() {
+        single_instance::AcquireResult::Primary { guard, wakeup_rx } => (guard, wakeup_rx),
+        single_instance::AcquireResult::SecondaryNotified => return Ok(()),
+    };
+
     if std::env::var_os("WGPU_BACKEND").is_none() {
         std::env::set_var("WGPU_BACKEND", "gl");
     }
@@ -136,7 +142,7 @@ fn main() -> Result<()> {
         .centered()
         .theme(AppState::theme)
         .subscription(AppState::subscription)
-        .run_with(AppState::boot)
+        .run_with(move || AppState::boot_with_wakeup(Some(single_instance_rx)))
         .map_err(|err| anyhow::anyhow!("failed to run iced application: {err}"))
 }
 

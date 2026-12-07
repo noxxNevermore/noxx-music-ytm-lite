@@ -195,6 +195,7 @@ pub struct AppState {
     media_event_rx: Arc<Mutex<Option<mpsc::Receiver<MediaControlEvent>>>>,
     tray: Option<SystemTray>,
     tray_event_rx: Arc<Mutex<Option<mpsc::Receiver<TrayEvent>>>>,
+    single_instance_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     _audio_thread: std::thread::JoinHandle<()>,
 }
 
@@ -305,10 +306,19 @@ pub enum Message {
     Audio(AudioEvent),
     MediaControl(MediaControlEvent),
     Tray(TrayEvent),
+    ShowExistingWindow,
+    FocusWindowHandle(Option<usize>),
 }
 
 impl AppState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn boot() -> (Self, Task<Message>) {
+        Self::boot_with_wakeup(None)
+    }
+
+    pub fn boot_with_wakeup(
+        single_instance_rx: Option<mpsc::Receiver<()>>,
+    ) -> (Self, Task<Message>) {
         let _ = cover_cache::init_cache_dir();
         let (audio_cmd_tx, audio_event_rx, audio_thread) = audio::spawn_audio_engine();
         let (media_event_tx, media_event_rx) = mpsc::channel(32);
@@ -392,6 +402,7 @@ impl AppState {
             media_event_rx: Arc::new(Mutex::new(Some(media_event_rx))),
             tray,
             tray_event_rx: Arc::new(Mutex::new(Some(tray_event_rx))),
+            single_instance_rx: Arc::new(Mutex::new(single_instance_rx)),
             _audio_thread: audio_thread,
         };
 
@@ -431,6 +442,11 @@ impl AppState {
             "tray-events",
             Arc::clone(&self.tray_event_rx),
             Message::Tray,
+        );
+        let single_instance_sub = channel_subscription(
+            "single-instance",
+            Arc::clone(&self.single_instance_rx),
+            |()| Message::ShowExistingWindow,
         );
         let window_sub = window::open_events().map(Message::WindowOpened);
         let close_sub = window::close_requests().map(Message::CloseRequested);
@@ -489,7 +505,15 @@ impl AppState {
             _ => None,
         });
 
-        let mut subs = vec![audio_sub, media_sub, tray_sub, window_sub, close_sub, input_sub];
+        let mut subs = vec![
+            audio_sub,
+            media_sub,
+            tray_sub,
+            single_instance_sub,
+            window_sub,
+            close_sub,
+            input_sub,
+        ];
         if self.is_animating() {
             subs.push(window::frames().map(Message::AnimationTick));
         }
@@ -1295,6 +1319,15 @@ impl AppState {
             }
             Message::AnimationTick(now) => self.handle_animation_tick(now),
             Message::Tray(event) => self.handle_tray_event(event),
+            Message::ShowExistingWindow => self.restore_from_tray(),
+            Message::FocusWindowHandle(hwnd) => {
+                if let Some(hwnd) = hwnd {
+                    bring_hwnd_to_front(hwnd);
+                }
+                self.window_id
+                    .map(window::gain_focus)
+                    .unwrap_or_else(Task::none)
+            }
             Message::Audio(event) => match event {
                 AudioEvent::TrackStarted(track_id) => self.promote_pending_track(&track_id),
                 AudioEvent::Progress {
@@ -1593,19 +1626,27 @@ impl AppState {
     }
 
     fn restore_from_tray(&mut self) -> Task<Message> {
+        let was_hidden = self.is_hidden_to_tray;
         self.is_hidden_to_tray = false;
         self.last_frame_at = None;
+
+        let activate = move |wid: window::Id| {
+            let mut tasks = Vec::with_capacity(4);
+            if was_hidden {
+                tasks.push(window::change_mode(wid, window::Mode::Windowed));
+            }
+            #[cfg(not(target_os = "windows"))]
+            tasks.push(window::minimize(wid, false));
+            tasks.push(window::run_with_handle(wid, |handle| {
+                Message::FocusWindowHandle(extract_win32_hwnd(&handle))
+            }));
+            tasks.push(window::gain_focus(wid));
+            Task::batch(tasks)
+        };
+
         match self.window_id {
-            Some(wid) => Task::batch([
-                window::change_mode(wid, window::Mode::Windowed),
-                window::gain_focus(wid),
-            ]),
-            None => window::get_latest().and_then(|wid| {
-                Task::batch([
-                    window::change_mode(wid, window::Mode::Windowed),
-                    window::gain_focus(wid),
-                ])
-            }),
+            Some(wid) => activate(wid),
+            None => window::get_latest().and_then(activate),
         }
     }
 
@@ -2171,6 +2212,34 @@ fn extract_win32_hwnd(handle: &window::raw_window_handle::WindowHandle<'_>) -> O
     {
         let _ = handle;
         None
+    }
+}
+
+fn bring_hwnd_to_front(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{
+                IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            },
+        };
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
     }
 }
 
@@ -2792,5 +2861,13 @@ mod tests {
         // Next cycle returns to Off.
         let _ = state.update(Message::CycleRepeatMode);
         assert_eq!(state.repeat_mode, RepeatMode::Off);
+    }
+
+    #[tokio::test]
+    async fn show_existing_window_clears_hidden_to_tray_state() {
+        let (mut state, _) = AppState::boot();
+        state.is_hidden_to_tray = true;
+        let _ = state.update(Message::ShowExistingWindow);
+        assert!(!state.is_hidden_to_tray);
     }
 }
