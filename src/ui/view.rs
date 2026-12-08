@@ -3,7 +3,7 @@ use std::time::Duration;
 use iced::{
     widget::{
         button, column, container, image as image_widget, mouse_area, row, scrollable, slider,
-        stack, text, text_input, Space,
+        stack, text, text_input, toggler, Space,
     },
     Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Theme,
 };
@@ -127,6 +127,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     if let Some(menu_track) = &state.active_menu_track {
         root_layers.push(view_track_context_overlay(state, menu_track));
     }
+    if state.show_settings {
+        root_layers.push(view_settings_overlay(state));
+    }
 
     stack(root_layers)
         .width(Length::Fill)
@@ -213,6 +216,18 @@ fn view_header(state: &AppState) -> Element<'_, Message> {
     .style(theme::pill_glass_container)
     .padding(3);
 
+    let settings_button = button(icons::settings(
+        16.0,
+        if state.show_settings {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    ))
+    .style(theme::playback_toggle_button(state.show_settings))
+    .on_press(Message::ToggleSettings)
+    .padding([7, 7]);
+
     let header_row = row![
         container(tabs)
             .width(Length::Shrink)
@@ -220,8 +235,8 @@ fn view_header(state: &AppState) -> Element<'_, Message> {
         container(search_capsule)
             .width(Length::Fill)
             .center_x(Length::Fill),
-        row![volume_control, window_controls]
-            .spacing(12)
+        row![volume_control, settings_button, window_controls]
+            .spacing(10)
             .align_y(Alignment::Center)
             .width(Length::Shrink),
     ]
@@ -250,6 +265,75 @@ fn view_status_banner(state: &AppState) -> Element<'_, Message> {
             .into(),
         None => Space::with_height(0).into(),
     }
+}
+
+fn view_settings_overlay(state: &AppState) -> Element<'_, Message> {
+    let header = row![
+        text("Настройки")
+            .size(18)
+            .font(theme::bold_font())
+            .color(theme::TEXT_PRIMARY),
+        Space::with_width(Length::Fill),
+        button(icons::window_close(14.0, theme::TEXT_PRIMARY))
+            .style(theme::window_control_button)
+            .on_press(Message::CloseSettings)
+            .padding([6, 6]),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let discord_row = container(
+        row![
+            column![
+                text("Показывать активность в Discord (Rich Presence)")
+                    .size(14)
+                    .color(theme::TEXT_PRIMARY),
+                text("Отображает статус «Слушает noxx music», обложку и прогресс трека")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            toggler(state.config.discord_rpc_enabled)
+                .on_toggle(Message::ToggleDiscordRpc)
+                .size(22)
+                .style(theme::sleek_toggler),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .style(theme::glass_container)
+    .padding([14, 16])
+    .width(Length::Fill);
+
+    let card = mouse_area(
+        container(
+            column![header, discord_row]
+                .spacing(16)
+                .width(Length::Fill),
+        )
+        .style(theme::floating_menu_container)
+        .padding(22)
+        .max_width(480)
+        .width(Length::Fill),
+    )
+    .on_press(Message::Noop);
+
+    mouse_area(
+        container(card)
+            .style(|_| iced::widget::container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))),
+                ..Default::default()
+            })
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(24)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::CloseSettings)
+    .into()
 }
 
 fn view_search_screen(state: &AppState) -> Element<'_, Message> {
@@ -1018,28 +1102,9 @@ fn view_now_playing_screen(state: &AppState) -> Element<'_, Message> {
         true,
     );
 
-    let total_secs = track.duration_sec.max(1) as f32;
-    let pos_secs = state.position.as_secs_f32().min(total_secs);
-
-    let seek_bar = container(
-        row![
-            text(format_duration(state.position))
-                .size(12)
-                .color(theme::TEXT_SECONDARY),
-            slider(0.0..=total_secs, pos_secs, Message::SeekChanged)
-                .style(theme::sleek_slider)
-                .step(0.5_f32)
-                .width(Length::Fill),
-            text(format_duration(Duration::from_secs(track.duration_sec)))
-                .size(12)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .max_width(340)
-    .width(Length::Fill);
+    let seek_bar = container(view_seek_bar(state.position, track.duration_sec, 12, 10))
+        .max_width(340)
+        .width(Length::Fill);
 
     let controls = row![
         view_shuffle_button(state, 18.0, 10),
@@ -1391,14 +1456,52 @@ fn view_mini_player<'a>(
         .spacing(6)
         .align_y(Alignment::Center);
 
+    let top_row = row![cover, title_btn, mini_controls]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    let shown_pos = if state.current_track.is_some() {
+        state.position
+    } else {
+        Duration::ZERO
+    };
+    let seek_row = view_seek_bar(shown_pos, track.duration_sec, 11, 8);
+
     container(
-        row![cover, title_btn, mini_controls]
-            .spacing(12)
-            .align_y(Alignment::Center)
+        column![top_row, seek_row]
+            .spacing(8)
             .width(Length::Fill),
     )
     .style(theme::glass_container)
     .padding([10, 14])
+    .width(Length::Fill)
+    .into()
+}
+
+fn view_seek_bar<'a>(
+    position: Duration,
+    duration_sec: u64,
+    text_size: u16,
+    spacing: u16,
+) -> Element<'a, Message> {
+    let total_secs = duration_sec.max(1) as f32;
+    let pos_secs = position.as_secs_f32().min(total_secs);
+
+    row![
+        text(format_duration(position))
+            .size(text_size)
+            .color(theme::TEXT_SECONDARY),
+        slider(0.0..=total_secs, pos_secs, Message::SeekChanged)
+            .style(theme::sleek_slider)
+            .step(0.5_f32)
+            .width(Length::Fill),
+        text(format_duration(Duration::from_secs(duration_sec)))
+            .size(text_size)
+            .color(theme::TEXT_SECONDARY),
+    ]
+    .spacing(spacing)
+    .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
 }

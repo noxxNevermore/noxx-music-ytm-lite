@@ -1,6 +1,6 @@
 use iced::{
     font,
-    widget::{button, container, image::Handle, scrollable, slider, text_input},
+    widget::{button, container, image::Handle, scrollable, slider, text_input, toggler},
     Background, Border, Color, Font, Theme,
 };
 use image::imageops::{self, FilterType};
@@ -276,6 +276,52 @@ pub fn sleek_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
             background: Background::Color(handle_color),
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// Clean glassmorphic switch style for settings toggles.
+pub fn sleek_toggler(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    match status {
+        toggler::Status::Active { is_toggled: true } => toggler::Style {
+            background: Color::from_rgba(1.0, 1.0, 1.0, 0.90),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: ICON_ON_PRIMARY,
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+        },
+        toggler::Status::Hovered { is_toggled: true } => toggler::Style {
+            background: Color::WHITE,
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: ICON_ON_PRIMARY,
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+        },
+        toggler::Status::Active { is_toggled: false } => toggler::Style {
+            background: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            background_border_width: 1.0,
+            background_border_color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            foreground: Color::from_rgba(1.0, 1.0, 1.0, 0.80),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+        },
+        toggler::Status::Hovered { is_toggled: false } => toggler::Style {
+            background: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            background_border_width: 1.0,
+            background_border_color: Color::from_rgba(1.0, 1.0, 1.0, 0.28),
+            foreground: Color::WHITE,
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
+        },
+        toggler::Status::Disabled => toggler::Style {
+            background: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+            background_border_width: 0.0,
+            background_border_color: Color::TRANSPARENT,
+            foreground: Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+            foreground_border_width: 0.0,
+            foreground_border_color: Color::TRANSPARENT,
         },
     }
 }
