@@ -35,6 +35,7 @@ pub struct PlaylistTrack {
     pub video_id: String,
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
     pub duration_sec: u64,
     pub thumbnail_url: String,
     pub set_video_id: String,
@@ -46,6 +47,7 @@ impl From<&PlaylistTrack> for Track {
             id: pt.video_id.clone(),
             title: pt.title.clone(),
             artist: pt.artist.clone(),
+            album: pt.album.clone(),
             duration_sec: pt.duration_sec,
             thumbnail_url: pt.thumbnail_url.clone(),
         }
@@ -475,6 +477,10 @@ fn parse_responsive_list_item(item: &Value) -> Option<PlaylistTrack> {
         .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
         .and_then(Value::as_array);
     let artist = extract_artist_from_runs(artist_runs);
+    let album_runs = item
+        .pointer("/flexColumns/2/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .and_then(Value::as_array);
+    let album = extract_album_from_runs(album_runs).or_else(|| extract_album_from_runs(artist_runs));
 
     let duration_text = join_runs(
         item.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs"),
@@ -491,6 +497,7 @@ fn parse_responsive_list_item(item: &Value) -> Option<PlaylistTrack> {
         video_id: video_id.to_owned(),
         title,
         artist,
+        album,
         duration_sec,
         thumbnail_url,
         set_video_id,
@@ -684,6 +691,25 @@ fn extract_artist_from_runs(runs: Option<&Vec<Value>>) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn extract_album_from_runs(runs: Option<&Vec<Value>>) -> Option<String> {
+    let arr = runs?;
+    for run in arr {
+        let is_album = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            .and_then(Value::as_str)
+            == Some("MUSIC_PAGE_TYPE_ALBUM");
+        if is_album {
+            if let Some(text) = run.get("text").and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn find_duration_in_runs(runs: Option<&Vec<Value>>) -> Option<u64> {

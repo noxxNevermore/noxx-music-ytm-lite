@@ -32,7 +32,9 @@ use tokio::sync::{mpsc, Semaphore};
 use crate::{
     audio::{self, AudioCommand, AudioEvent},
     audio_cache,
+    config::{self, AppConfig},
     cover_cache,
+    discord_rpc::{DiscordRpc, DiscordRpcEvent},
     history,
     lyrics::{self, LyricsData},
     media::SystemMediaControls,
@@ -196,6 +198,9 @@ pub struct AppState {
     tray: Option<SystemTray>,
     tray_event_rx: Arc<Mutex<Option<mpsc::Receiver<TrayEvent>>>>,
     single_instance_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    pub config: AppConfig,
+    pub show_settings: bool,
+    discord_rpc: DiscordRpc,
     _audio_thread: std::thread::JoinHandle<()>,
 }
 
@@ -308,6 +313,10 @@ pub enum Message {
     Tray(TrayEvent),
     ShowExistingWindow,
     FocusWindowHandle(Option<usize>),
+    ToggleSettings,
+    CloseSettings,
+    ToggleDiscordRpc(bool),
+    Noop,
 }
 
 impl AppState {
@@ -324,6 +333,8 @@ impl AppState {
         let (media_event_tx, media_event_rx) = mpsc::channel(32);
         let (tray_event_tx, tray_event_rx) = mpsc::channel(16);
         let tray = SystemTray::new(tray_event_tx);
+        let config = config::load_config();
+        let discord_rpc = DiscordRpc::spawn(config.discord_rpc_enabled);
         let history = history::load_history();
 
         let ytm_auth = YtmAuthClient::load_or_new();
@@ -403,6 +414,9 @@ impl AppState {
             tray,
             tray_event_rx: Arc::new(Mutex::new(Some(tray_event_rx))),
             single_instance_rx: Arc::new(Mutex::new(single_instance_rx)),
+            config,
+            show_settings: false,
+            discord_rpc,
             _audio_thread: audio_thread,
         };
 
@@ -487,6 +501,9 @@ impl AppState {
                     && key == Key::Named(Named::Space)
                 {
                     return Some(Message::TogglePause);
+                }
+                if status == Status::Ignored && key == Key::Named(Named::Escape) {
+                    return Some(Message::CloseSettings);
                 }
 
                 None
@@ -1303,6 +1320,7 @@ impl AppState {
                 if self.tray.is_some() {
                     self.hide_to_tray(self.window_id)
                 } else {
+                    self.discord_rpc.shutdown();
                     match self.window_id {
                         Some(id) => window::close(id),
                         None => iced::exit(),
@@ -1314,6 +1332,7 @@ impl AppState {
                 if self.tray.is_some() {
                     self.hide_to_tray(Some(id))
                 } else {
+                    self.discord_rpc.shutdown();
                     window::close(id)
                 }
             }
@@ -1328,6 +1347,23 @@ impl AppState {
                     .map(window::gain_focus)
                     .unwrap_or_else(Task::none)
             }
+            Message::ToggleSettings => {
+                self.close_track_menu();
+                self.show_settings = !self.show_settings;
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.show_settings = false;
+                Task::none()
+            }
+            Message::ToggleDiscordRpc(enabled) => {
+                self.config.discord_rpc_enabled = enabled;
+                config::save_config_async(&self.config);
+                self.discord_rpc
+                    .send(DiscordRpcEvent::ToggleEnabled(enabled));
+                Task::none()
+            }
+            Message::Noop => Task::none(),
             Message::Audio(event) => match event {
                 AudioEvent::TrackStarted(track_id) => self.promote_pending_track(&track_id),
                 AudioEvent::Progress {
@@ -1342,6 +1378,16 @@ impl AppState {
                     self.is_paused = is_paused;
 
                     let secs = position.as_secs();
+                    if paused_changed {
+                        if is_paused {
+                            self.discord_rpc.send(DiscordRpcEvent::PlaybackPaused);
+                        } else if let Some(track) = &self.current_track {
+                            self.discord_rpc.send(DiscordRpcEvent::PlaybackResumed {
+                                elapsed_secs: secs,
+                                duration_secs: track.duration_sec,
+                            });
+                        }
+                    }
                     if paused_changed || secs != self.last_smtc_sync_secs {
                         self.last_smtc_sync_secs = secs;
                         if let Some(controls) = self.media_controls.as_mut() {
@@ -1437,13 +1483,18 @@ impl AppState {
     }
 
     fn set_paused(&mut self, paused: bool) {
-        if self.current_track.is_none() {
+        let Some(track) = self.current_track.as_ref() else {
             return;
-        }
+        };
         if paused {
             let _ = self.audio_cmd_tx.try_send(AudioCommand::Pause);
+            self.discord_rpc.send(DiscordRpcEvent::PlaybackPaused);
         } else {
             let _ = self.audio_cmd_tx.try_send(AudioCommand::Resume);
+            self.discord_rpc.send(DiscordRpcEvent::PlaybackResumed {
+                elapsed_secs: self.position.as_secs(),
+                duration_secs: track.duration_sec,
+            });
         }
         self.is_paused = paused;
         if let Some(controls) = self.media_controls.as_mut() {
@@ -1536,6 +1587,7 @@ impl AppState {
         }
 
         self.is_paused = true;
+        self.discord_rpc.send(DiscordRpcEvent::PlaybackStopped);
         if let Some(controls) = self.media_controls.as_mut() {
             if self.current_track.is_some() {
                 controls.set_playback(true, self.position);
@@ -1580,6 +1632,7 @@ impl AppState {
                 let _ = self.audio_cmd_tx.try_send(AudioCommand::Stop);
                 self.is_paused = true;
                 self.position = Duration::ZERO;
+                self.discord_rpc.send(DiscordRpcEvent::PlaybackStopped);
                 if let Some(controls) = self.media_controls.as_mut() {
                     controls.set_stopped();
                 }
@@ -1605,12 +1658,22 @@ impl AppState {
     }
 
     fn seek_to(&mut self, target: Duration) -> Task<Message> {
-        self.position = target;
-        let _ = self.audio_cmd_tx.try_send(AudioCommand::Seek(target));
+        let Some(track) = &self.current_track else {
+            return Task::none();
+        };
+        let clamped = if track.duration_sec > 0 {
+            target.min(Duration::from_secs(track.duration_sec))
+        } else {
+            target
+        };
+        self.position = clamped;
+        let _ = self.audio_cmd_tx.try_send(AudioCommand::Seek(clamped));
+        self.discord_rpc.send(DiscordRpcEvent::TrackSeeked {
+            elapsed_secs: clamped.as_secs(),
+            duration_secs: track.duration_sec,
+        });
         if let Some(controls) = self.media_controls.as_mut() {
-            if self.current_track.is_some() {
-                controls.set_playback(self.is_paused, target);
-            }
+            controls.set_playback(self.is_paused, clamped);
         }
         self.sync_lyrics_scroll()
     }
@@ -1660,6 +1723,7 @@ impl AppState {
             TrayEvent::NextTrack => self.play_next(true),
             TrayEvent::Exit => {
                 let _ = self.audio_cmd_tx.try_send(AudioCommand::Stop);
+                self.discord_rpc.shutdown();
                 self.tray.take();
                 iced::exit()
             }
@@ -1817,6 +1881,14 @@ impl AppState {
         if let Some(tray) = self.tray.as_ref() {
             tray.set_tooltip(&format!("noxx music — {} - {}", started.artist, started.title));
         }
+        self.discord_rpc.send(DiscordRpcEvent::TrackStarted {
+            title: started.title.clone(),
+            artist: started.artist.clone(),
+            album: started.album.clone(),
+            duration_secs: started.duration_sec,
+            elapsed_secs: 0,
+            cover_url: (!started.thumbnail_url.is_empty()).then(|| started.thumbnail_url.clone()),
+        });
 
         history::record_track(&mut self.history, started.clone());
         history::save_history_async(&self.history);
@@ -2607,6 +2679,7 @@ mod tests {
             id: id.to_owned(),
             title: id.to_owned(),
             artist: String::from("Artist"),
+            album: None,
             duration_sec: 120,
             thumbnail_url: String::new(),
         };
@@ -2690,6 +2763,7 @@ mod tests {
             id: id.to_owned(),
             title: id.to_owned(),
             artist: String::from("Artist"),
+            album: None,
             duration_sec: 120,
             thumbnail_url: String::new(),
         };
@@ -2740,6 +2814,7 @@ mod tests {
             id: id.to_owned(),
             title: id.to_owned(),
             artist: String::from("Artist"),
+            album: None,
             duration_sec: 120,
             thumbnail_url: format!("https://example.com/{id}.jpg"),
         };
@@ -2780,6 +2855,7 @@ mod tests {
                 id: format!("s{i}"),
                 title: format!("Song {i}"),
                 artist: String::from("Artist"),
+                album: None,
                 duration_sec: 180,
                 thumbnail_url: String::new(),
             })
@@ -2823,6 +2899,7 @@ mod tests {
             id: id.to_owned(),
             title: id.to_owned(),
             artist: String::from("Artist"),
+            album: None,
             duration_sec: 120,
             thumbnail_url: String::new(),
         };
@@ -2869,5 +2946,24 @@ mod tests {
         state.is_hidden_to_tray = true;
         let _ = state.update(Message::ShowExistingWindow);
         assert!(!state.is_hidden_to_tray);
+    }
+
+    #[tokio::test]
+    async fn toggle_settings_and_discord_rpc_updates_state() {
+        let (mut state, _) = AppState::boot();
+        assert!(!state.show_settings);
+
+        let _ = state.update(Message::ToggleSettings);
+        assert!(state.show_settings);
+
+        let initial = state.config.discord_rpc_enabled;
+        let _ = state.update(Message::ToggleDiscordRpc(!initial));
+        assert_eq!(state.config.discord_rpc_enabled, !initial);
+
+        let _ = state.update(Message::ToggleDiscordRpc(initial));
+        assert_eq!(state.config.discord_rpc_enabled, initial);
+
+        let _ = state.update(Message::CloseSettings);
+        assert!(!state.show_settings);
     }
 }

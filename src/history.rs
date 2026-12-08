@@ -68,6 +68,7 @@ mod tests {
             id: id.to_owned(),
             title: id.to_owned(),
             artist: String::from("Artist"),
+            album: None,
             duration_sec: 180,
             thumbnail_url: String::new(),
         }

@@ -21,6 +21,8 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub album: Option<String>,
     pub duration_sec: u64,
     pub thumbnail_url: String,
 }
@@ -37,6 +39,12 @@ impl From<TrackItem> for Track {
                 .join(", ")
         };
 
+        let album = item
+            .album
+            .map(|a| a.name)
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+
         let thumbnail_url = item
             .cover
             .into_iter()
@@ -48,6 +56,7 @@ impl From<TrackItem> for Track {
             id: item.id,
             title: item.name,
             artist,
+            album,
             duration_sec: u64::from(item.duration.unwrap_or(0)),
             thumbnail_url,
         }
@@ -337,6 +346,7 @@ mod tests {
             id: id.to_owned(),
             title: title.to_owned(),
             artist: String::from("Artist"),
+            album: None,
             duration_sec: 180,
             thumbnail_url: String::new(),
         };
