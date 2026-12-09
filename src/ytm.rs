@@ -261,10 +261,7 @@ async fn resolve_player(
             .player_from_client(video_id, ct)
             .await
         {
-            Ok(player)
-                if select_best_audio_stream(&player.audio_streams).is_some()
-                    || player.select_audio_stream(&StreamFilter::new()).is_some() =>
-            {
+            Ok(player) if select_best_audio_stream(&player.audio_streams).is_some() => {
                 return Ok(player);
             }
             Ok(_) => {}
@@ -275,8 +272,40 @@ async fn resolve_player(
         }
     }
 
-    if let Ok(player) = rp.query().player(video_id).await {
-        return Ok(player);
+    // Prefer DesktopMusic unauthenticated (with BotGuard PO token) and retry once on transient errors
+    // before falling back to Desktop/Tv/Ios.
+    for attempt in 0..2 {
+        match rp
+            .query()
+            .player_from_client(video_id, ClientType::DesktopMusic)
+            .await
+        {
+            Ok(player) if select_best_audio_stream(&player.audio_streams).is_some() => {
+                return Ok(player);
+            }
+            Ok(_) => break,
+            Err(err) => {
+                let retryable = matches!(
+                    err,
+                    RustyPipeError::Http(_) | RustyPipeError::Extraction(ExtractionError::Botguard(_))
+                );
+                last_err = Some(err);
+                if !retryable || attempt == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    for ct in [ClientType::Desktop, ClientType::Tv, ClientType::Ios] {
+        match rp.query().player_from_client(video_id, ct).await {
+            Ok(player) if select_best_audio_stream(&player.audio_streams).is_some() => {
+                return Ok(player);
+            }
+            Ok(_) => {}
+            Err(err) => last_err = Some(err),
+        }
     }
 
     Err(last_err.unwrap_or(RustyPipeError::Auth(AuthError::NoLogin)))
@@ -311,7 +340,7 @@ fn select_best_audio_stream(streams: &[AudioStream]) -> Option<&AudioStream> {
 
     streams
         .iter()
-        .filter(|s| s.drm_systems.is_empty() && s.codec == AudioCodec::Opus)
+        .filter(|s| s.drm_systems.is_empty() && s.codec != AudioCodec::Opus)
         .max_by_key(|s| s.bitrate)
 }
 

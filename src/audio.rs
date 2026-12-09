@@ -61,6 +61,7 @@ struct ActivePlayback {
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
     PlayUrl { track_id: String, url: String },
+    PreloadUrl { track_id: String, url: String },
     PlayFile { track_id: String, path: PathBuf },
     Pause,
     Resume,
@@ -75,6 +76,7 @@ pub enum AudioEvent {
     TrackStarted(String),
     Progress { position: Duration, is_paused: bool },
     TrackFinished,
+    LoadError { track_id: String, error: String },
     Error(String),
 }
 
@@ -133,7 +135,9 @@ fn run_audio_loop(
 
     let http_client = Client::builder()
         .user_agent(USER_AGENT)
-        .pool_max_idle_per_host(1)
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(2)
         .build()
         .context("failed to build HTTP client for audio streaming")?;
 
@@ -144,9 +148,13 @@ fn run_audio_loop(
 
     rt.block_on(async move {
         let (dl_tx, mut dl_rx) = mpsc::channel::<(u64, String, Result<(PathBuf, u64)>)>(4);
+        let (preload_tx, mut preload_rx) = mpsc::channel::<(u64, String, Result<(PathBuf, u64)>)>(4);
         let mut active_playback: Option<ActivePlayback> = None;
         let mut current_req_id: u64 = 0;
-        let mut active_download: Option<JoinHandle<()>> = None;
+        let mut preload_req_id: u64 = 0;
+        let mut active_download: Option<(String, JoinHandle<()>)> = None;
+        let mut active_preload: Option<(u64, String, JoinHandle<()>)> = None;
+        let mut waiting_on_preload: Option<String> = None;
         let mut has_active_track = false;
         let mut target_volume: f32 = 1.0;
         let mut fade = FadeMode::None;
@@ -171,8 +179,9 @@ fn run_audio_loop(
                             has_active_track = false;
                             fade = FadeMode::None;
                             last_emitted_progress = None;
+                            waiting_on_preload = None;
                             let req_id = current_req_id;
-                            if let Some(handle) = active_download.take() {
+                            if let Some((_, handle)) = active_download.take() {
                                 handle.abort();
                             }
                             while let Ok((_, _, res)) = dl_rx.try_recv() {
@@ -182,33 +191,82 @@ fn run_audio_loop(
                             // Drop the previous track's Sink/Decoder/file completely before downloading the next one.
                             drop_sink(&mut active_playback);
 
+                            if active_preload.as_ref().is_some_and(|(_, tid, _)| tid == &track_id) {
+                                waiting_on_preload = Some(track_id);
+                            } else {
+                                if let Some((_, _, handle)) = active_preload.take() {
+                                    handle.abort();
+                                }
+                                while let Ok((_, _, res)) = preload_rx.try_recv() {
+                                    drop(res);
+                                }
+
+                                let client = http_client.clone();
+                                let tx = dl_tx.clone();
+                                let tid = track_id.clone();
+                                let handle = tokio::spawn(async move {
+                                    let res = download_audio_to_cache(&client, &tid, &url, req_id).await;
+                                    let _ = tx.send((req_id, tid, res)).await;
+                                });
+                                active_download = Some((track_id, handle));
+                            }
+                        }
+                        AudioCommand::PreloadUrl { track_id, url } => {
+                            if active_download.as_ref().is_some_and(|(tid, _)| tid == &track_id)
+                                || active_preload.as_ref().is_some_and(|(_, tid, _)| tid == &track_id)
+                            {
+                                continue;
+                            }
+                            if let Some((_, _, handle)) = active_preload.take() {
+                                handle.abort();
+                            }
+                            while let Ok((_, _, res)) = preload_rx.try_recv() {
+                                drop(res);
+                            }
+
+                            preload_req_id = preload_req_id.wrapping_add(1);
+                            let pre_id = preload_req_id;
                             let client = http_client.clone();
-                            let tx = dl_tx.clone();
-                            active_download = Some(tokio::spawn(async move {
-                                let res = download_audio_to_cache(&client, &track_id, &url, req_id).await;
-                                let _ = tx.send((req_id, track_id, res)).await;
-                            }));
+                            let tx = preload_tx.clone();
+                            let tid = track_id.clone();
+                            let handle = tokio::spawn(async move {
+                                let res = download_audio_to_cache(&client, &tid, &url, pre_id.saturating_add(1_000_000)).await;
+                                let _ = tx.send((pre_id, tid, res)).await;
+                            });
+                            active_preload = Some((pre_id, track_id, handle));
                         }
                         AudioCommand::PlayFile { track_id, path } => {
                             current_req_id = current_req_id.wrapping_add(1);
                             has_active_track = false;
                             fade = FadeMode::None;
                             last_emitted_progress = None;
-                            if let Some(handle) = active_download.take() {
+                            waiting_on_preload = None;
+                            if let Some((_, handle)) = active_download.take() {
                                 handle.abort();
                             }
                             while let Ok((_, _, res)) = dl_rx.try_recv() {
                                 drop(res);
+                            }
+                            if active_preload.as_ref().is_some_and(|(_, tid, _)| tid == &track_id) {
+                                if let Some((_, _, handle)) = active_preload.take() {
+                                    handle.abort();
+                                }
+                                while let Ok((_, _, res)) = preload_rx.try_recv() {
+                                    drop(res);
+                                }
                             }
 
                             drop_sink(&mut active_playback);
 
                             let byte_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                             if byte_len == 0 {
-                                let _ = event_tx.try_send(AudioEvent::Error(format!(
-                                    "cached audio file is missing or empty: {}",
-                                    path.display()
-                                )));
+                                let _ = event_tx.try_send(AudioEvent::LoadError {
+                                    track_id,
+                                    error: format!(
+                                        "cached audio file is missing or empty: {}",
+                                        path.display()
+                                    ),
+                                });
                             } else {
                                 start_ready_track(
                                     stream.mixer(),
@@ -270,10 +328,17 @@ fn run_audio_loop(
                             has_active_track = false;
                             fade = FadeMode::None;
                             last_emitted_progress = None;
-                            if let Some(handle) = active_download.take() {
+                            waiting_on_preload = None;
+                            if let Some((_, handle)) = active_download.take() {
                                 handle.abort();
                             }
                             while let Ok((_, _, res)) = dl_rx.try_recv() {
+                                drop(res);
+                            }
+                            if let Some((_, _, handle)) = active_preload.take() {
+                                handle.abort();
+                            }
+                            while let Ok((_, _, res)) = preload_rx.try_recv() {
                                 drop(res);
                             }
                             drop_sink(&mut active_playback);
@@ -287,6 +352,7 @@ fn run_audio_loop(
                         continue;
                     }
                     active_download = None;
+                    waiting_on_preload = None;
 
                     match download_result {
                         Ok((cached_path, byte_len)) => {
@@ -303,10 +369,46 @@ fn run_audio_loop(
                             );
                         }
                         Err(err) => {
-                            let _ = event_tx.try_send(AudioEvent::Error(format!(
-                                "failed to download audio stream: {err}"
-                            )));
+                            let _ = event_tx.try_send(AudioEvent::LoadError {
+                                track_id,
+                                error: format!("failed to download audio stream: {err}"),
+                            });
                         }
+                    }
+                }
+
+                Some((pre_id, track_id, preload_result)) = preload_rx.recv() => {
+                    if !active_preload.as_ref().is_some_and(|(id, _, _)| *id == pre_id) {
+                        drop(preload_result);
+                        continue;
+                    }
+                    active_preload = None;
+
+                    if waiting_on_preload.as_deref() == Some(track_id.as_str()) {
+                        waiting_on_preload = None;
+                        match preload_result {
+                            Ok((cached_path, byte_len)) => {
+                                last_emitted_progress = None;
+                                start_ready_track(
+                                    stream.mixer(),
+                                    &mut active_playback,
+                                    track_id,
+                                    &cached_path,
+                                    byte_len,
+                                    &mut has_active_track,
+                                    &mut fade,
+                                    &event_tx,
+                                );
+                            }
+                            Err(err) => {
+                                let _ = event_tx.try_send(AudioEvent::LoadError {
+                                    track_id,
+                                    error: format!("failed to download audio stream: {err}"),
+                                });
+                            }
+                        }
+                    } else {
+                        drop(preload_result);
                     }
                 }
 
@@ -384,10 +486,16 @@ fn run_audio_loop(
             }
         }
 
-        if let Some(handle) = active_download.take() {
+        if let Some((_, handle)) = active_download.take() {
             handle.abort();
         }
         while let Ok((_, _, res)) = dl_rx.try_recv() {
+            drop(res);
+        }
+        if let Some((_, _, handle)) = active_preload.take() {
+            handle.abort();
+        }
+        while let Ok((_, _, res)) = preload_rx.try_recv() {
             drop(res);
         }
         drop_sink(&mut active_playback);
@@ -419,9 +527,10 @@ fn start_ready_track(
     let file = match File::open(audio_path) {
         Ok(file) => file,
         Err(err) => {
-            let _ = event_tx.try_send(AudioEvent::Error(format!(
-                "failed to open buffered audio stream: {err}"
-            )));
+            let _ = event_tx.try_send(AudioEvent::LoadError {
+                track_id,
+                error: format!("failed to open buffered audio stream: {err}"),
+            });
             return;
         }
     };
@@ -447,9 +556,10 @@ fn start_ready_track(
             let _ = event_tx.try_send(AudioEvent::TrackStarted(track_id));
         }
         Err(err) => {
-            let _ = event_tx.try_send(AudioEvent::Error(format!(
-                "failed to decode audio stream: {err}"
-            )));
+            let _ = event_tx.try_send(AudioEvent::LoadError {
+                track_id,
+                error: format!("failed to decode audio stream: {err}"),
+            });
         }
     }
 }
@@ -508,39 +618,66 @@ async fn download_googlevideo_ranged_to_writer(
     total_len: usize,
     writer: &mut BufWriter<tokio::fs::File>,
 ) -> Result<u64> {
-    const CHUNK_SIZE: usize = 1024 * 1024;
+    const SINGLE_REQUEST_MAX_BYTES: usize = 16 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 2 * 1024 * 1024;
+    const MAX_CHUNK_RETRIES: usize = 2;
+
     let mut offset = 0usize;
     let sep = if url.contains('?') { '&' } else { '?' };
 
     while offset < total_len {
-        let end = (offset + CHUNK_SIZE - 1).min(total_len - 1);
-        let chunk_url = format!("{url}{sep}range={offset}-{end}");
-        let mut res = client
-            .get(&chunk_url)
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/")
-            .send()
-            .await
-            .context("HTTP request for audio chunk failed")?
-            .error_for_status()
-            .context("audio chunk server returned error status")?;
+        let step = if offset == 0 && total_len <= SINGLE_REQUEST_MAX_BYTES {
+            total_len
+        } else {
+            CHUNK_SIZE
+        };
+        let end = (offset + step - 1).min(total_len - 1);
+        let mut attempt = 0usize;
 
-        let mut chunk_written = 0usize;
-        while let Some(part) = res
-            .chunk()
-            .await
-            .context("failed to read audio chunk bytes")?
-        {
-            writer
-                .write_all(&part)
-                .await
-                .context("failed to write audio chunk to buffer file")?;
-            chunk_written += part.len();
+        loop {
+            let req_start = offset;
+            let chunk_url = format!("{url}{sep}range={req_start}-{end}");
+            let attempt_res = async {
+                let mut res = client
+                    .get(&chunk_url)
+                    .header("Origin", "https://www.youtube.com")
+                    .header("Referer", "https://www.youtube.com/")
+                    .send()
+                    .await
+                    .context("HTTP request for audio chunk failed")?
+                    .error_for_status()
+                    .context("audio chunk server returned error status")?;
+
+                let mut chunk_written = 0usize;
+                while let Some(part) = res
+                    .chunk()
+                    .await
+                    .context("failed to read audio chunk bytes")?
+                {
+                    writer
+                        .write_all(&part)
+                        .await
+                        .context("failed to write audio chunk to buffer file")?;
+                    offset += part.len();
+                    chunk_written += part.len();
+                }
+                if chunk_written == 0 {
+                    anyhow::bail!("received empty audio chunk for range {req_start}-{end}");
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+
+            match attempt_res {
+                Ok(()) => break,
+                Err(err) if attempt < MAX_CHUNK_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                    let _ = err;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        if chunk_written == 0 {
-            anyhow::bail!("received empty audio chunk for range {offset}-{end}");
-        }
-        offset += chunk_written;
     }
 
     Ok(offset as u64)
@@ -655,6 +792,9 @@ mod tests {
                 Ok(Some(AudioEvent::TrackFinished)) => {
                     playback_advanced = true;
                     break;
+                }
+                Ok(Some(AudioEvent::LoadError { track_id, error })) => {
+                    panic!("unexpected load error for {track_id}: {error}")
                 }
                 Ok(Some(AudioEvent::Error(err))) => panic!("unexpected audio error: {err}"),
                 Ok(None) => break,

@@ -184,6 +184,8 @@ pub struct AppState {
     pub active_line_progress: f32,
     last_smtc_sync_secs: u64,
     consecutive_load_errors: u32,
+    pending_track_retries: u8,
+    in_flight_preload_id: Option<String>,
     last_scroll_window: Option<(ScrollList, usize, usize)>,
     in_flight_covers: HashSet<String>,
     last_frame_at: Option<Instant>,
@@ -269,6 +271,10 @@ pub enum Message {
     StreamResolved {
         track_id: String,
         result: Result<ResolvedStream, String>,
+    },
+    PreloadStreamResolved {
+        track_id: String,
+        result: Result<Option<String>, String>,
     },
     LyricsLoaded {
         track_id: String,
@@ -400,6 +406,8 @@ impl AppState {
             active_line_progress: 1.0,
             last_smtc_sync_secs: 0,
             consecutive_load_errors: 0,
+            pending_track_retries: 0,
+            in_flight_preload_id: None,
             last_scroll_window: None,
             in_flight_covers: HashSet::new(),
             last_frame_at: None,
@@ -669,7 +677,11 @@ impl AppState {
                     track.thumbnail_url.clone(),
                 )));
                 self.enqueue_priority(track);
-                Task::batch([cover_task, self.refresh_queue_covers_if_visible()])
+                Task::batch([
+                    cover_task,
+                    self.refresh_queue_covers_if_visible(),
+                    self.schedule_next_track_preload(),
+                ])
             }
             Message::ToggleTrackMenu {
                 track,
@@ -1150,7 +1162,28 @@ impl AppState {
                             .try_send(AudioCommand::SetVolume(self.volume));
                     }
                     Err(err) => {
-                        return self.handle_track_load_error(format!("Stream error: {err}"));
+                        return self.retry_or_skip_pending_track(format!("Stream error: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::PreloadStreamResolved { track_id, result } => {
+                if self.in_flight_preload_id.as_deref() != Some(track_id.as_str()) {
+                    return Task::none();
+                }
+                if self.pending_track.is_some() {
+                    self.in_flight_preload_id = None;
+                    return Task::none();
+                }
+                match result {
+                    Ok(Some(url)) => {
+                        let _ = self
+                            .audio_cmd_tx
+                            .try_send(AudioCommand::PreloadUrl { track_id, url });
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.in_flight_preload_id = None;
                     }
                 }
                 Task::none()
@@ -1220,7 +1253,7 @@ impl AppState {
             Message::ToggleShuffle => self.toggle_shuffle(),
             Message::CycleRepeatMode => {
                 self.repeat_mode = self.repeat_mode.next();
-                Task::none()
+                self.schedule_next_track_preload()
             }
             Message::SeekChanged(seconds) => {
                 let target = Duration::from_secs_f32(seconds.max(0.0));
@@ -1400,13 +1433,20 @@ impl AppState {
                     self.sync_lyrics_scroll()
                 }
                 AudioEvent::TrackFinished => self.handle_track_finished(),
-                AudioEvent::Error(err) => {
-                    if self.pending_track.is_some() {
-                        self.handle_track_load_error(format!("Audio error: {err}"))
+                AudioEvent::LoadError { track_id, error } => {
+                    if self
+                        .pending_track
+                        .as_ref()
+                        .is_some_and(|t| t.id == track_id)
+                    {
+                        self.retry_or_skip_pending_track(format!("Audio error: {error}"))
                     } else {
-                        self.status_message = Some(format!("Audio error: {err}"));
                         Task::none()
                     }
+                }
+                AudioEvent::Error(err) => {
+                    self.status_message = Some(format!("Audio error: {err}"));
+                    Task::none()
                 }
             },
             Message::MediaControl(event) => self.handle_media_control(event),
@@ -1564,7 +1604,10 @@ impl AppState {
                 active_id.and_then(|id| self.context_queue.iter().position(|t| t.id == id));
         }
 
-        self.refresh_queue_covers_if_visible()
+        Task::batch([
+            self.refresh_queue_covers_if_visible(),
+            self.schedule_next_track_preload(),
+        ])
     }
 
     fn handle_track_finished(&mut self) -> Task<Message> {
@@ -1921,7 +1964,44 @@ impl AppState {
             }
         }
 
-        self.sync_lyrics_scroll()
+        Task::batch([
+            self.sync_lyrics_scroll(),
+            self.schedule_next_track_preload(),
+        ])
+    }
+
+    fn retry_or_skip_pending_track(&mut self, err_msg: String) -> Task<Message> {
+        const MAX_SINGLE_TRACK_RETRIES: u8 = 1;
+
+        if self.pending_track_retries < MAX_SINGLE_TRACK_RETRIES {
+            if let Some(track) = self.pending_track.as_ref() {
+                self.pending_track_retries += 1;
+                let id = track.id.clone();
+                self.status_message = Some(format!(
+                    "Повторная попытка: {} - {}...",
+                    track.artist, track.title
+                ));
+                return Self::resolve_stream_task(id);
+            }
+        }
+
+        self.handle_track_load_error(err_msg)
+    }
+
+    fn resolve_stream_task(id: String) -> Task<Message> {
+        Task::perform(
+            async move {
+                if let Some(cached_path) = audio_cache::get_cached_audio_path(&id).await {
+                    return (id, Ok(ResolvedStream::LocalFile(cached_path)));
+                }
+                let result = ytm::get_audio_stream_url(&id)
+                    .await
+                    .map(ResolvedStream::Url)
+                    .map_err(|e| e.to_string());
+                (id, result)
+            },
+            |(track_id, result)| Message::StreamResolved { track_id, result },
+        )
     }
 
     fn handle_track_load_error(&mut self, err_msg: String) -> Task<Message> {
@@ -1967,6 +2047,10 @@ impl AppState {
         let thumbnail_url = track.thumbnail_url.clone();
 
         // Keep current_track, HQ cover, and ambient_bg unchanged until AudioEvent::TrackStarted.
+        self.pending_track_retries = 0;
+        if self.in_flight_preload_id.as_deref() == Some(track_id.as_str()) {
+            self.in_flight_preload_id = None;
+        }
         self.pending_track = Some(track);
         self.pending_hq_cover = None;
         self.pending_ambient_bg = None;
@@ -1974,22 +2058,7 @@ impl AppState {
         self.status_message =
             Some(custom_status.unwrap_or_else(|| format!("Загрузка {artist} - {title}...")));
 
-        let stream_task = Task::perform(
-            {
-                let id = track_id.clone();
-                async move {
-                    if let Some(cached_path) = audio_cache::get_cached_audio_path(&id).await {
-                        return (id, Ok(ResolvedStream::LocalFile(cached_path)));
-                    }
-                    let result = ytm::get_audio_stream_url(&id)
-                        .await
-                        .map(ResolvedStream::Url)
-                        .map_err(|e| e.to_string());
-                    (id, result)
-                }
-            },
-            |(track_id, result)| Message::StreamResolved { track_id, result },
-        );
+        let stream_task = Self::resolve_stream_task(track_id.clone());
 
         let lyrics_task = Task::perform(
             {
@@ -2026,6 +2095,43 @@ impl AppState {
             visuals_task,
             self.refresh_queue_covers_if_visible(),
         ])
+    }
+
+    fn schedule_next_track_preload(&mut self) -> Task<Message> {
+        if self.pending_track.is_some() || self.current_track.is_none() {
+            return Task::none();
+        }
+        let Some(next) = peek_next_track(
+            &self.priority_queue,
+            &self.context_queue,
+            self.context_index,
+            self.repeat_mode,
+        ) else {
+            return Task::none();
+        };
+        if next.id.is_empty()
+            || self.current_track.as_ref().is_some_and(|t| t.id == next.id)
+            || self.in_flight_preload_id.as_deref() == Some(next.id.as_str())
+        {
+            return Task::none();
+        }
+
+        let track_id = next.id.clone();
+        self.in_flight_preload_id = Some(track_id.clone());
+
+        Task::perform(
+            async move {
+                if audio_cache::get_cached_audio_path(&track_id).await.is_some() {
+                    return (track_id, Ok(None));
+                }
+                let result = ytm::get_audio_stream_url(&track_id)
+                    .await
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+                (track_id, result)
+            },
+            |(track_id, result)| Message::PreloadStreamResolved { track_id, result },
+        )
     }
 
     fn refresh_queue_covers_if_visible(&mut self) -> Task<Message> {
@@ -2600,6 +2706,30 @@ fn take_next_track(
     Some(context_queue[next_idx].clone())
 }
 
+fn peek_next_track<'a>(
+    priority_queue: &'a VecDeque<Track>,
+    context_queue: &'a [Track],
+    context_index: Option<usize>,
+    repeat_mode: RepeatMode,
+) -> Option<&'a Track> {
+    if let Some(track) = priority_queue.front() {
+        return Some(track);
+    }
+
+    if repeat_mode == RepeatMode::One || context_queue.is_empty() {
+        return None;
+    }
+
+    let wrap_context = repeat_mode == RepeatMode::All;
+    let next_idx = match context_index {
+        Some(idx) if idx + 1 < context_queue.len() => idx + 1,
+        Some(_) if wrap_context => 0,
+        Some(_) => return None,
+        None => 0,
+    };
+    context_queue.get(next_idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2965,5 +3095,83 @@ mod tests {
 
         let _ = state.update(Message::CloseSettings);
         assert!(!state.show_settings);
+    }
+
+    #[tokio::test]
+    async fn load_error_retries_once_before_skipping_track() {
+        let (mut state, _) = AppState::boot();
+        let make_track = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: String::from("Artist"),
+            album: None,
+            duration_sec: 120,
+            thumbnail_url: String::new(),
+        };
+
+        state.set_context_queue(vec![make_track("t0"), make_track("t1")], Some(0));
+        state.pending_track = Some(make_track("t0"));
+        assert_eq!(state.pending_track_retries, 0);
+
+        // First error retries the same track instead of advancing context_index.
+        let _ = state.update(Message::Audio(AudioEvent::LoadError {
+            track_id: String::from("t0"),
+            error: String::from("403"),
+        }));
+        assert_eq!(state.context_index, Some(0));
+        assert_eq!(
+            state.pending_track.as_ref().map(|t| t.id.as_str()),
+            Some("t0")
+        );
+        assert_eq!(state.pending_track_retries, 1);
+
+        // Second error skips to t1 and resets pending_track_retries.
+        let _ = state.update(Message::Audio(AudioEvent::LoadError {
+            track_id: String::from("t0"),
+            error: String::from("403"),
+        }));
+        assert_eq!(state.context_index, Some(1));
+        assert_eq!(
+            state.pending_track.as_ref().map(|t| t.id.as_str()),
+            Some("t1")
+        );
+        assert_eq!(state.pending_track_retries, 0);
+    }
+
+    #[test]
+    fn peek_next_track_respects_priority_and_repeat_modes() {
+        let track = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: String::from("Artist"),
+            album: None,
+            duration_sec: 120,
+            thumbnail_url: String::new(),
+        };
+        let context = vec![track("c0"), track("c1")];
+        let mut priority = VecDeque::new();
+
+        assert_eq!(
+            peek_next_track(&priority, &context, Some(0), RepeatMode::Off).map(|t| t.id.as_str()),
+            Some("c1")
+        );
+        assert_eq!(
+            peek_next_track(&priority, &context, Some(1), RepeatMode::Off).map(|t| t.id.as_str()),
+            None
+        );
+        assert_eq!(
+            peek_next_track(&priority, &context, Some(1), RepeatMode::All).map(|t| t.id.as_str()),
+            Some("c0")
+        );
+        assert_eq!(
+            peek_next_track(&priority, &context, Some(0), RepeatMode::One).map(|t| t.id.as_str()),
+            None
+        );
+
+        priority.push_back(track("p0"));
+        assert_eq!(
+            peek_next_track(&priority, &context, Some(0), RepeatMode::One).map(|t| t.id.as_str()),
+            Some("p0")
+        );
     }
 }
