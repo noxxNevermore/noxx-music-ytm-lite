@@ -161,15 +161,17 @@ impl RustyPipeQuery {
             } else {
                 let (po_tokens, valid_until) = self.get_po_tokens(&[video_id, &ident]).await?;
                 let mut po_tokens = po_tokens.into_iter();
-                let po_token = po_tokens.next().unwrap();
-                let session_po_token = po_tokens.next().unwrap();
+                let content_token = po_tokens.next().unwrap();
+                let session_token = po_tokens.next().unwrap();
                 Ok(PlayerPoToken {
                     visitor_data,
                     session_po_token: Some(PoToken {
-                        po_token: session_po_token,
+                        po_token: content_token,
                         valid_until,
                     }),
-                    content_po_token: Some(ServiceIntegrity { po_token }),
+                    content_po_token: Some(ServiceIntegrity {
+                        po_token: session_token,
+                    }),
                 })
             }
         } else {
