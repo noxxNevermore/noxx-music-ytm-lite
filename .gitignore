@@ -9,8 +9,11 @@ history.json
 bg_snapshot.bin
 rustypipe-botguard*
 
-# Temporary / editor files
+# Temporary / editor / local tooling files
 *.tmp
 *.log
 .DS_Store
 Thumbs.db
+GEMINI.md
+.cargo-ok
+.cargo_vcs_info.json
